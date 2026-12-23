@@ -59,6 +59,13 @@ struct CheatMeta {
 };
 static Service g_cht;
 
+// Sadece Dread calisiyorsa baglan; diger oyunlara dokunma
+static bool dreadRunning() {
+    u64 pid = 0, program = 0;
+    return R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) &&
+           R_SUCCEEDED(pminfoGetProgramId(&program, pid)) && program == 0x010093801237C000ULL;
+}
+
 static Result chtOpen() { return serviceDispatch(&g_cht, 65003); }
 static Result chtMeta(CheatMeta* m) { return serviceDispatchOut(&g_cht, 65002, *m); }
 static bool chtRead(u64 addr, void* out, u64 size) {
@@ -98,7 +105,7 @@ static void readRow(u64 grid, int row) {
 static void poll() {
     g_ok = false;
     CheatMeta m = {};
-    if (R_FAILED(chtOpen()) || R_FAILED(chtMeta(&m)) || m.program_id != TITLE_ID) {
+    if (!dreadRunning() || R_FAILED(chtOpen()) || R_FAILED(chtMeta(&m)) || m.program_id != TITLE_ID) {
         g_msg = "Metroid Dread bekleniyor";
         return;
     }
@@ -208,7 +215,9 @@ static int listenSocket() {
 }
 
 int main() {
-    Result rc = smGetService(&g_cht, "dmnt:cht");
+    Result rc = pmdmntInitialize();
+    if (R_SUCCEEDED(rc)) rc = pminfoInitialize();
+    if (R_SUCCEEDED(rc)) rc = smGetService(&g_cht, "dmnt:cht");
     if (R_FAILED(rc)) diagAbortWithResult(rc);
     int server = -1;
     u64 last = 0;
