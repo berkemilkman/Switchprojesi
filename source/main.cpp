@@ -9,11 +9,16 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <netinet/tcp.h>
 #include "page.h"
+#ifndef DATA_DIR
+#define DATA_DIR "sdmc:/config/dreadmap/"
+#endif
 
 extern "C" {
 u32 __nx_applet_type = AppletType_None;
 u32 __nx_fs_num_sessions = 1;
+
 
 void __libnx_initheap(void) {
     static u8 heap[0x100000];
@@ -40,12 +45,15 @@ void __appInit(void) {
     cfg.sb_efficiency = 2;
     cfg.num_bsd_sessions = 3;
     cfg.bsd_service_type = BsdServiceType_User;
+    if (R_SUCCEEDED(fsInitialize())) fsdevMountSdmc();
     Result rc = socketInitialize(&cfg);
     if (R_FAILED(rc)) diagAbortWithResult(rc);
 }
 
 void __appExit(void) {
     socketExit();
+    fsdevUnmountAll();
+    fsExit();
     smExit();
 }
 }
@@ -86,7 +94,8 @@ static u8 g_rle[COLS * ROWS * 3 / 4];
 static bool g_ok = false, g_build = false;
 static char g_area[48] = "";
 static const char* g_msg = "Oyun bekleniyor";
-static float g_x, g_y, g_col, g_rowpos;
+static float g_x, g_y, g_ox, g_oy;
+static u64 g_grid = 0;
 static int g_next = 0;
 
 static bool ptr(u64 addr, u64* out) {
@@ -104,6 +113,7 @@ static void readRow(u64 grid, int row) {
 
 static void poll() {
     g_ok = false;
+    g_grid = 0;
     CheatMeta m = {};
     if (!dreadRunning() || R_FAILED(chtOpen()) || R_FAILED(chtMeta(&m)) || m.program_id != TITLE_ID) {
         g_msg = "Metroid Dread bekleniyor";
@@ -137,13 +147,19 @@ static void poll() {
     }
     g_x = pos.x;
     g_y = pos.y;
-    g_col = (pos.x - origin.x) / 100.0f;
-    g_rowpos = (pos.y - origin.y) / 100.0f;
-    // Oyuncunun cevresi her turda, haritanin geri kalani parca parca (hafif yuk)
-    int pr = (g_rowpos >= 0 && g_rowpos < ROWS) ? (int)g_rowpos : 0;
-    for (int r = pr - 2; r <= pr + 2; r++) readRow(grid, r);
-    for (int i = 0; i < 10; i++) { readRow(grid, g_next); g_next = (g_next + 1) % ROWS; }
+    g_ox = origin.x;
+    g_oy = origin.y;
+    g_grid = grid;
     g_ok = true;
+}
+
+// Oyuncunun cevresi ve haritanin geri kalani parca parca (hafif yuk)
+static void pollCells() {
+    if (!g_grid) return;
+    float row = (g_y - g_oy) / 100.0f;
+    int pr = (row >= 0 && row < ROWS) ? (int)row : 0;
+    for (int r = pr - 2; r <= pr + 2; r++) readRow(g_grid, r);
+    for (int i = 0; i < 6; i++) { readRow(g_grid, g_next); g_next = (g_next + 1) % ROWS; }
 }
 
 // ---- HTTP ----
@@ -180,25 +196,84 @@ static size_t encodeMap() {
     return out;
 }
 
-static void serve(int fd) {
+static int stateJson(char* j, size_t size) {
+    return g_ok
+        ? snprintf(j, size, "{\"ok\":true,\"build\":%s,\"area\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"ox\":%.1f,\"oy\":%.1f}",
+                   g_build ? "true" : "false", g_area, g_x, g_y, g_ox, g_oy)
+        : snprintf(j, size, "{\"ok\":false,\"msg\":\"%s\"}", g_msg);
+}
+
+// Surekli konum akisi (Server-Sent Events)
+static int g_events = -1;
+
+static void pushState() {
+    if (g_events < 0) return;
+    char j[256], m[288];
+    stateJson(j, sizeof(j));
+    int n = snprintf(m, sizeof(m), "data: %s\n\n", j);
+    // Gonderilemiyorsa baglantiyi kapat; tarayici kendisi yeniden baglanir
+    if (send(g_events, m, n, MSG_DONTWAIT) != n) {
+        close(g_events);
+        g_events = -1;
+    }
+}
+
+// system.pkg parcalari (HTTP Range)
+static void servePkg(int fd, const char* req) {
+    static char buf[0x4000];
+    unsigned long long from = 0, to = 0;
+    const char* r = strstr(req, "bytes=");
+    FILE* f = fopen(DATA_DIR "system.pkg", "rb");
+    if (!f || !r || sscanf(r, "bytes=%llu-%llu", &from, &to) != 2 || to < from ||
+        to - from >= 0x1000000ULL || fseek(f, (long)from, SEEK_SET)) {
+        const char* e = f ? "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                          : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sendAll(fd, e, strlen(e));
+        if (f) fclose(f);
+        return;
+    }
+    size_t left = to - from + 1;
+    int n = snprintf(buf, sizeof(buf), "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n"
+                     "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", left);
+    sendAll(fd, buf, n);
+    while (left) {
+        size_t got = fread(buf, 1, left < sizeof(buf) ? left : sizeof(buf), f);
+        if (!got) break;
+        sendAll(fd, buf, got);
+        left -= got;
+    }
+    fclose(f);
+}
+
+// true donerse baglanti acik kalir
+static bool serve(int fd) {
     timeval tv = { 1, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char req[1024] = {};
-    if (recv(fd, req, sizeof(req) - 1, 0) <= 0) return;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    char req[2048] = {};
+    if (recv(fd, req, sizeof(req) - 1, 0) <= 0) return false;
+    if (!strncmp(req, "GET /events", 11)) {
+        const char* h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\nretry: 500\n\n";
+        sendAll(fd, h, strlen(h));
+        if (g_events >= 0) close(g_events);
+        g_events = fd;
+        return true;
+    }
     if (!strncmp(req, "GET /state", 10)) {
         char j[256];
-        int n = g_ok
-            ? snprintf(j, sizeof(j), "{\"ok\":true,\"build\":%s,\"area\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"col\":%.2f,\"row\":%.2f}",
-                       g_build ? "true" : "false", g_area, g_x, g_y, g_col, g_rowpos)
-            : snprintf(j, sizeof(j), "{\"ok\":false,\"area\":\"\",\"msg\":\"%s\"}", g_msg);
+        int n = stateJson(j, sizeof(j));
         reply(fd, "application/json", j, n);
     } else if (!strncmp(req, "GET /map", 8)) {
         size_t len = encodeMap();
         reply(fd, "application/octet-stream", g_rle, len);
+    } else if (!strncmp(req, "GET /pkg", 8)) {
+        servePkg(fd, req);
     } else {
         reply(fd, "text/html; charset=utf-8", PAGE, sizeof(PAGE) - 1);
     }
+    return false;
 }
 
 static int listenSocket() {
@@ -220,26 +295,30 @@ int main() {
     if (R_SUCCEEDED(rc)) rc = smGetService(&g_cht, "dmnt:cht");
     if (R_FAILED(rc)) diagAbortWithResult(rc);
     int server = -1;
-    u64 last = 0;
+    u64 last = 0, lastCells = 0;
     int errors = 0;
     while (true) {
         if (server < 0) {
             server = listenSocket();
             if (server < 0) { svcSleepThread(2'000'000'000ULL); continue; }
         }
-        if (armTicksToNs(armGetSystemTick() - last) > 200'000'000ULL) {
-            poll();
+        if (armTicksToNs(armGetSystemTick() - last) > 30'000'000ULL) {
             last = armGetSystemTick();
+            poll();
+            pushState();
+            if (armTicksToNs(armGetSystemTick() - lastCells) > 100'000'000ULL) {
+                lastCells = armGetSystemTick();
+                pollCells();
+            }
         }
         fd_set set;
         FD_ZERO(&set);
         FD_SET(server, &set);
-        timeval tv = { 0, 100000 };
+        timeval tv = { 0, 15000 };
         int n = select(server + 1, &set, nullptr, nullptr, &tv);
         int client = n > 0 ? accept(server, nullptr, nullptr) : -1;
         if (client >= 0) {
-            serve(client);
-            close(client);
+            if (!serve(client)) close(client);
             errors = 0;
         } else if (n != 0 && ++errors > 5) {  // uyku modundan sonra soketi yenile
             close(server);

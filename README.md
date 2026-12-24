@@ -14,3 +14,10 @@ iPad tarayıcısında gösterir. Deneysel: gerçek cihazda henüz test edilmedi.
 
 ## Lisans
 GPL-3.0. Bellek adresleri [eden-duo-companions](https://github.com/catmona/eden-duo-companions) projesinden.
+
+## Oyun görünümlü harita
+Kendi oyununuzdan `packs/system/system.pkg` dosyasını (2.1.0 güncellemesindeki) çıkarıp
+`/config/dreadmap/system.pkg` olarak SD karta koyun. Oyun dosyaları bu repoya eklenmez.
+Dosya yoksa sayfa basit blok görünümünü gösterir.
+
+Sayfa `web/index.html` içinde; değiştirdikten sonra `python3 tools/gen_page.py` çalıştırın.
