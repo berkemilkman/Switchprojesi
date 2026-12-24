@@ -18,6 +18,8 @@ GPL-3.0. Bellek adresleri [eden-duo-companions](https://github.com/catmona/eden-
 ## Oyun görünümlü harita
 Kendi oyununuzdan `packs/system/system.pkg` dosyasını (2.1.0 güncellemesindeki) çıkarıp
 `/config/dreadmap/system.pkg` olarak SD karta koyun. Oyun dosyaları bu repoya eklenmez.
+Oyunun gerçek ikonları `system.pkg` içinden okunur; içinde yoksa RomFS'ten
+`textures/system/minimap/icons/icons.bctex` dosyasını da aynı klasöre koyun.
 Dosya yoksa sayfa basit blok görünümünü gösterir.
 
 Sayfa `web/index.html` içinde; değiştirdikten sonra `python3 tools/gen_page.py` çalıştırın.

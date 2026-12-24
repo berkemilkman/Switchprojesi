@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <string>
+#include <unordered_map>
 #include <netinet/tcp.h>
 #include "page.h"
 #ifndef DATA_DIR
@@ -21,7 +23,7 @@ u32 __nx_fs_num_sessions = 1;
 
 
 void __libnx_initheap(void) {
-    static u8 heap[0x100000];
+    static u8 heap[0x180000];
     extern char *fake_heap_start, *fake_heap_end;
     fake_heap_start = (char*)heap;
     fake_heap_end = (char*)heap + sizeof(heap);
@@ -95,7 +97,7 @@ static bool g_ok = false, g_build = false;
 static char g_area[48] = "";
 static const char* g_msg = "Oyun bekleniyor";
 static float g_x, g_y, g_ox, g_oy;
-static u64 g_grid = 0;
+static u64 g_grid = 0, g_game = 0;
 static int g_next = 0;
 
 static bool ptr(u64 addr, u64* out) {
@@ -150,6 +152,7 @@ static void poll() {
     g_ox = origin.x;
     g_oy = origin.y;
     g_grid = grid;
+    g_game = game;
     g_ok = true;
 }
 
@@ -160,6 +163,87 @@ static void pollCells() {
     int pr = (row >= 0 && row < ROWS) ? (int)row : 0;
     for (int r = pr - 2; r <= pr + 2; r++) readRow(g_grid, r);
     for (int i = 0; i < 6; i++) { readRow(g_grid, g_next); g_next = (g_next + 1) % ROWS; }
+}
+
+// ---- Alinan esyalar / acilan kapilar (oyunun blackboard'u) ----
+// p: alindi, o: kapi acildi, v: henuz bulunmamis gizli esya
+struct Prop { char kind; std::string actor; };
+static std::unordered_map<u64, Prop> g_props;   // anahtar isaretcisi -> anlami
+static std::string g_marks, g_building;
+static char g_marksArea[48] = "";
+static u32 g_propPos = 0;
+
+static bool readName(u64 key, char* out, size_t size) {
+    u64 p;
+    memset(out, 0, size);
+    if (!ptr(key + 0x10, &p)) return false;
+    // isim kisa olabilir: kucuk parcalarla oku
+    for (size_t i = 0; i + 16 < size; i += 16) {
+        if (!chtRead(p + i, out + i, 16)) return i > 0;
+        if (memchr(out + i, 0, 16)) return true;
+    }
+    return true;
+}
+
+static void scanMarks(u64 game) {
+    if (strcmp(g_marksArea, g_area) != 0) {
+        strcpy(g_marksArea, g_area);
+        g_props.clear();
+        g_marks.clear();
+        g_building.clear();
+        g_propPos = 0;
+    }
+    u32 sections = 0;
+    u64 svals, skeys, section = 0;
+    if (!chtRead(game + 0x968 + 0x18, &sections, 4) || sections == 0 || sections > 4096 ||
+        !ptr(game + 0x968 + 0x08, &svals) || !ptr(game + 0x968 + 0x10, &skeys))
+        return;
+    char name[128];
+    for (u32 i = 0; i < sections && !section; i++) {
+        u64 key;
+        if (ptr(skeys + i * 8, &key) && readName(key, name, sizeof(name)) && !strcmp(name, g_area))
+            ptr(svals + i * 8, &section);
+    }
+    u32 count = 0;
+    u64 pvals, pkeys;
+    if (!section || !chtRead(section + 0x30, &count, 4) || count > 20000 ||
+        !ptr(section + 0x20, &pvals) || !ptr(section + 0x28, &pkeys))
+        return;
+    static u64 keys[64];
+    int fresh = 0;  // tur basina sinirli sayida yeni isim oku (konum akisi takilmasin)
+    while (g_propPos < count && fresh < 80) {
+        u32 n = count - g_propPos < 64 ? count - g_propPos : 64;
+        if (!chtRead(pkeys + (u64)g_propPos * 8, keys, n * 8)) break;
+        for (u32 j = 0; j < n; j++, g_propPos++) {
+            auto it = g_props.find(keys[j]);
+            if (it == g_props.end()) {
+                if (g_props.size() >= 6000) g_props.clear();
+                Prop prop = { 0, "" };
+                if (readName(keys[j], name, sizeof(name))) {
+                    static const struct { const char* suffix; char kind; } KINDS[] = {
+                        { ":PICKABLE:PickedUp", 'p' }, { ":DOOR:Opened", 'o' }, { ":PICKABLE:Unveiled", 'v' } };
+                    size_t len = strlen(name);
+                    for (auto& k : KINDS) {
+                        size_t s = strlen(k.suffix);
+                        if (len > s && !strcmp(name + len - s, k.suffix)) prop = { k.kind, std::string(name, len - s) };
+                    }
+                }
+                it = g_props.emplace(keys[j], prop).first;
+                fresh++;
+            }
+            if (!it->second.kind) continue;
+            u8 value = 0;
+            if (!chtRead(pvals + (u64)(g_propPos) * 0x18, &value, 1)) continue;
+            bool want = it->second.kind == 'v' ? value == 0 : value != 0;
+            if (want && g_building.size() < 0x4000)
+                g_building += std::string(1, it->second.kind) + " " + it->second.actor + "\n";
+        }
+    }
+    if (g_propPos >= count) {
+        g_marks = g_building;
+        g_building.clear();
+        g_propPos = 0;
+    }
 }
 
 // ---- HTTP ----
@@ -219,11 +303,11 @@ static void pushState() {
 }
 
 // system.pkg parcalari (HTTP Range)
-static void servePkg(int fd, const char* req) {
+static void servePkg(int fd, const char* req, const char* path) {
     static char buf[0x4000];
     unsigned long long from = 0, to = 0;
     const char* r = strstr(req, "bytes=");
-    FILE* f = fopen(DATA_DIR "system.pkg", "rb");
+    FILE* f = fopen(path, "rb");
     if (!f || !r || sscanf(r, "bytes=%llu-%llu", &from, &to) != 2 || to < from ||
         to - from >= 0x1000000ULL || fseek(f, (long)from, SEEK_SET)) {
         const char* e = f ? "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -233,8 +317,11 @@ static void servePkg(int fd, const char* req) {
         return;
     }
     size_t left = to - from + 1;
+    fseek(f, 0, SEEK_END);
+    long total = ftell(f);
+    fseek(f, (long)from, SEEK_SET);
     int n = snprintf(buf, sizeof(buf), "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n"
-                     "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", left);
+                     "Content-Length: %zu\r\nX-Size: %ld\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", left, total);
     sendAll(fd, buf, n);
     while (left) {
         size_t got = fread(buf, 1, left < sizeof(buf) ? left : sizeof(buf), f);
@@ -268,8 +355,12 @@ static bool serve(int fd) {
     } else if (!strncmp(req, "GET /map", 8)) {
         size_t len = encodeMap();
         reply(fd, "application/octet-stream", g_rle, len);
+    } else if (!strncmp(req, "GET /marks", 10)) {
+        reply(fd, "text/plain", g_marks.data(), g_marks.size());
+    } else if (!strncmp(req, "GET /icons", 10)) {
+        servePkg(fd, req, DATA_DIR "icons.bctex");
     } else if (!strncmp(req, "GET /pkg", 8)) {
-        servePkg(fd, req);
+        servePkg(fd, req, DATA_DIR "system.pkg");
     } else {
         reply(fd, "text/html; charset=utf-8", PAGE, sizeof(PAGE) - 1);
     }
@@ -309,6 +400,7 @@ int main() {
             if (armTicksToNs(armGetSystemTick() - lastCells) > 100'000'000ULL) {
                 lastCells = armGetSystemTick();
                 pollCells();
+                if (g_ok) scanMarks(g_game);
             }
         }
         fd_set set;

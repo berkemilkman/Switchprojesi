@@ -24,6 +24,7 @@ def visit(i):
     return n
 visit(0)
 html = open(os.path.join(root, 'web/index.html')).read().replace('__TYPES__', json.dumps(out, separators=(',', ':')))
+html = html.replace('__ICONS__', open(os.path.join(root, 'tools/icons.json')).read())
 assert ')HTML"' not in html
 with open(os.path.join(root, 'source/page.h'), 'w') as f:
     f.write('#pragma once\n// tools/gen_page.py tarafindan uretildi\nstatic const char PAGE[] =\n')
